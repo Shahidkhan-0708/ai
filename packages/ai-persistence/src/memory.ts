@@ -51,7 +51,14 @@ const compareUtf8Bytes = (left: string, right: string): number => {
     }
   }
 
-  return leftBytes.length - rightBytes.length
+  const byteOrder = leftBytes.length - rightBytes.length
+  if (byteOrder !== 0) return byteOrder
+  // Distinct strings can encode to the same bytes: a lone surrogate encodes
+  // as U+FFFD. Break the tie by code unit so the order stays total — with a
+  // plain 0 here, cursor paging would treat the second key as already seen
+  // and skip it.
+  if (left === right) return 0
+  return left < right ? -1 : 1
 }
 
 class MemoryMessageStore implements MessageStore {
@@ -516,8 +523,16 @@ class MemoryBlobStore implements BlobStore {
     }
     const keys = [...this.blobs.keys()]
       .filter((key) => key.startsWith(options?.prefix ?? ''))
-      .filter((key) => options?.cursor === undefined || key > options.cursor)
-      .sort()
+      // Byte order, not the default string order: UTF-16 code-unit order
+      // places astral keys (lead surrogate 0xD800-0xDBFF) before U+E000-U+FFFF
+      // keys, while their UTF-8 bytes sort after. The cursor filter must use
+      // the same order as the sort or paging would skip/repeat keys.
+      .filter(
+        (key) =>
+          options?.cursor === undefined ||
+          compareUtf8Bytes(key, options.cursor) > 0,
+      )
+      .sort(compareUtf8Bytes)
     const pageKeys = limit === undefined ? keys : keys.slice(0, limit)
     const objects = pageKeys.map((key) => {
       const blob = this.blobs.get(key)
