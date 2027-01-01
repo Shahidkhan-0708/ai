@@ -345,3 +345,65 @@ describe('memoryLogState({ now })', () => {
     ])
   })
 })
+
+describe('memory blob list ordering', () => {
+  it('lists keys in UTF-8 byte order, not UTF-16 code-unit order', async () => {
+    const { blobs } = memoryPersistence().stores
+    // U+FFFD encodes as EF BF BD and U+10000 as F0 90 80 80, so byte order
+    // puts the replacement character first. Default string order compares
+    // UTF-16 code units (0xFFFD vs the 0xD800 lead surrogate) and reverses
+    // them.
+    await blobs!.put('k/\u{10000}', new Uint8Array([1]))
+    await blobs!.put('k/\uFFFD', new Uint8Array([2]))
+    await blobs!.put('k/a', new Uint8Array([3]))
+
+    const page = await blobs!.list({ prefix: 'k/' })
+    expect(page.objects.map((object) => object.key)).toEqual([
+      'k/a',
+      'k/\uFFFD',
+      'k/\u{10000}',
+    ])
+  })
+
+  it('pages astral and high-BMP keys exactly once with a cursor', async () => {
+    const { blobs } = memoryPersistence().stores
+    await blobs!.put('k/\u{10000}', new Uint8Array([1]))
+    await blobs!.put('k/\uFFFD', new Uint8Array([2]))
+
+    const first = await blobs!.list({ prefix: 'k/', limit: 1 })
+    expect(first.objects.map((object) => object.key)).toEqual(['k/\uFFFD'])
+    expect(first.truncated).toBe(true)
+
+    const second = await blobs!.list({
+      prefix: 'k/',
+      limit: 1,
+      cursor: first.cursor,
+    })
+    expect(second.objects.map((object) => object.key)).toEqual([
+      'k/\u{10000}',
+    ])
+    expect(second.truncated).toBeFalsy()
+  })
+
+  it('does not skip a key that encodes to the same bytes as the cursor', async () => {
+    const { blobs } = memoryPersistence().stores
+    // A lone surrogate encodes as U+FFFD, so these two distinct keys have
+    // identical UTF-8 bytes. Paging must still visit both.
+    await blobs!.put('k/\uFFFD', new Uint8Array([1]))
+    await blobs!.put('k/\uD800', new Uint8Array([2]))
+
+    const seen: Array<string> = []
+    let cursor: string | undefined
+    for (let guard = 0; guard < 5; guard++) {
+      const page = await blobs!.list({
+        prefix: 'k/',
+        limit: 1,
+        ...(cursor !== undefined ? { cursor } : {}),
+      })
+      seen.push(...page.objects.map((object) => object.key))
+      if (!page.truncated) break
+      cursor = page.cursor
+    }
+    expect(seen).toEqual(['k/\uD800', 'k/\uFFFD'])
+  })
+})
